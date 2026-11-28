@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>온라인 바둑</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1 class="logo"><span class="dot b"></span><span class="dot w"></span>온라인 바둑</h1>
+    <span id="conn" class="conn">연결 중…</span>
+  </header>
+
+  <!-- 로비 -->
+  <main id="lobby" class="screen lobby" hidden>
+    <!-- 계정 -->
+    <section class="card" id="accountCard">
+      <div id="guestBox">
+        <h3>로그인</h3>
+        <form id="authForm" class="auth" autocomplete="on">
+          <input id="authUser" name="username" maxlength="16" placeholder="아이디 (2~16자)" autocomplete="username" required>
+          <input id="authPass" name="password" type="password" maxlength="100" placeholder="비밀번호 (6자 이상)" autocomplete="current-password" required>
+          <div class="actions">
+            <button type="submit" id="btnLogin" class="primary">로그인</button>
+            <button type="button" id="btnSignup">회원가입</button>
+          </div>
+        </form>
+        <p class="muted small">로그인하지 않아도 손님으로 둘 수 있어요. 레이팅은 회원끼리 둔 <b>빠른 대전</b>에만 반영돼요.</p>
+      </div>
+      <div id="memberBox" hidden>
+        <div class="member">
+          <div>
+            <p class="member-name"><b id="meName"></b> 님</p>
+            <p class="muted small" id="meRecord"></p>
+          </div>
+          <div class="rating-badge"><small>레이팅</small><b id="meRating">1500</b></div>
+        </div>
+        <div class="actions">
+          <button type="button" id="btnMyProfile">내 기록</button>
+          <button type="button" id="btnLogout">로그아웃</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 대국 -->
+    <section class="card hero">
+      <h2>브라우저에서 바로 두는<br>2인 실시간 바둑</h2>
+      <label class="field" id="nameField">
+        <span>닉네임 (손님)</span>
+        <input id="name" maxlength="16" placeholder="예: 바둑왕">
+      </label>
+      <div class="settings">
+        <h3>대국 설정</h3>
+        <div class="set-row">
+          <span class="set-label">판 크기</span>
+          <div class="seg" role="radiogroup" aria-label="판 크기">
+            <label><input type="radio" name="size" value="9"><span>9줄</span></label>
+            <label><input type="radio" name="size" value="13"><span>13줄</span></label>
+            <label><input type="radio" name="size" value="19" checked><span>19줄</span></label>
+          </div>
+        </div>
+        <label class="set-row">
+          <span class="set-label">기본 시간</span>
+          <select id="selMain"></select>
+        </label>
+        <label class="set-row">
+          <span class="set-label">초읽기</span>
+          <select id="selByo"></select>
+        </label>
+        <p class="muted small" id="setSummary"></p>
+      </div>
+      <div class="actions">
+        <button id="btnQuick" class="primary">빠른 대전</button>
+        <button id="btnCreate">방 만들기</button>
+      </div>
+      <form id="joinForm" class="join">
+        <input id="joinCode" maxlength="6" placeholder="방 코드 6자리" autocomplete="off">
+        <button type="submit">입장</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h3>봇과 연습하기</h3>
+      <div class="bot-row">
+        <div class="seg" role="radiogroup" aria-label="난이도">
+          <label><input type="radio" name="botLevel" value="easy" checked><span>쉬움</span></label>
+          <label><input type="radio" name="botLevel" value="normal"><span>보통</span></label>
+        </div>
+      </div>
+      <button id="btnBot" class="wide">돌돌이와 대국 (나는 흑 · 위의 대국 설정 사용)</button>
+    </section>
+
+    <section class="card">
+      <h3>랭킹</h3>
+      <ol id="leaderboard" class="ranking"><li class="muted">아직 레이팅 대국이 없습니다.</li></ol>
+    </section>
+
+    <section class="card">
+      <h3>최근 대국</h3>
+      <ul id="recent" class="recent"><li class="muted">아직 기록이 없습니다.</li></ul>
+    </section>
+  </main>
+
+  <!-- 사용자 프로필 (전적 · 최근 대국) -->
+  <dialog id="profile" class="profile">
+    <div class="profile-head">
+      <h2 id="pfName"></h2>
+      <button type="button" id="pfClose" class="icon-btn" aria-label="닫기">✕</button>
+    </div>
+    <div class="pf-stats">
+      <div><small>레이팅</small><b id="pfRating"></b></div>
+      <div><small>전적</small><b id="pfRecord"></b></div>
+      <div><small>승률</small><b id="pfRate"></b></div>
+    </div>
+    <h3>최근 대국</h3>
+    <ul id="pfGames" class="recent"></ul>
+  </dialog>
+
+  <!-- 대기 화면 (빠른 대전 매칭 중 / 초대 방) -->
+  <main id="waiting" class="screen" hidden>
+    <section class="card center">
+      <div class="spinner"></div>
+      <h2 id="waitTitle">상대를 찾는 중…</h2>
+      <p id="waitSettings" class="muted"></p>
+      <div id="invite" hidden>
+        <p class="muted">아래 링크를 친구에게 보내세요. 친구가 들어오면 바로 대국이 시작됩니다.</p>
+        <p class="code">방 코드 <b id="roomCode"></b></p>
+        <div class="copy">
+          <input id="inviteLink" readonly>
+          <button id="btnCopy">복사</button>
+        </div>
+      </div>
+      <button id="btnCancel">취소</button>
+    </section>
+  </main>
+
+  <!-- 대국 화면 -->
+  <main id="game" class="screen game" hidden>
+    <div id="stage" class="stage">
+      <!-- 3D 장면: 바 테이블과 건너편에 앉은 캐릭터 '돌돌이' (scene3d.js가 그림) -->
+      <div id="view3d" class="view3d">
+        <div class="hint3d">드래그: 시점 회전 · 휠/두 손가락: 확대 · 클릭: 착수</div>
+        <button id="btnResetView" class="reset3d" type="button">시점 초기화</button>
+      </div>
+      <!-- 2D 바둑판 -->
+      <div class="board-wrap">
+        <svg id="board" role="img" aria-label="바둑판"></svg>
+      </div>
+    </div>
+    <aside class="panel">
+      <div id="pBlack" class="player">
+        <span class="stone b"></span>
+        <div class="who"><b class="pname"></b><small class="pstat"></small></div>
+        <span class="clock">10:00</span>
+      </div>
+      <div id="pWhite" class="player">
+        <span class="stone w"></span>
+        <div class="who"><b class="pname"></b><small class="pstat"></small></div>
+        <span class="clock">10:00</span>
+      </div>
+      <p id="status" class="status"></p>
+      <p id="info" class="muted small"></p>
+      <p id="tcInfo" class="muted small"></p>
+      <div class="actions">
+        <button id="btnPass">통과</button>
+        <button id="btnResign" class="danger">기권</button>
+      </div>
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="chkSfx" checked><span>효과음</span></label>
+        <label class="toggle"><input type="checkbox" id="chkVoice" checked><span>초읽기 음성</span></label>
+      </div>
+      <label class="toggle" id="toggle3d">
+        <input type="checkbox" id="chk3d" checked>
+        <span>3D 보기 · 캐릭터 연출</span>
+      </label>
+      <div class="kifu">
+        <h3>기보</h3>
+        <ol id="kifu"></ol>
+      </div>
+      <div id="resultBox" class="result" hidden>
+        <h2 id="resultTitle"></h2>
+        <p id="resultReason"></p>
+        <p id="resultRating" class="rating-change" hidden></p>
+        <button id="btnLobby" class="primary">로비로</button>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="clock.js"></script>
+  <script src="sound.js"></script>
+  <script src="scene3d.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
