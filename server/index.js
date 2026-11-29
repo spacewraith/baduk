@@ -1,6 +1,6 @@
 // 게임 서버: 웹 화면 배포 + 계정/레이팅 API + 매칭 + 방 관리 + 실시간 착수 동기화(웹소켓)
-// 외부 패키지 없이 Node.js 기본 모듈만 사용한다 → 클라우드 서버에서 `node server/index.js` 한 줄로 실행
-// (데이터베이스는 Node.js 내장 SQLite. Node 22.13 이상 필요)
+// 웹·웹소켓은 Node.js 기본 모듈만 사용. 외부 패키지는 PostgreSQL 드라이버(pg) 하나뿐
+// 데이터베이스: DB_HOST가 있으면 AWS RDS(PostgreSQL), 없으면 SQLite 파일 (server/db.js). Node 22.13 이상
 
 const fs = require('fs');
 const path = require('path');
@@ -9,18 +9,19 @@ const crypto = require('crypto');
 const { attachWebSocket } = require('./ws');
 const { Game, GoError, BLACK, WHITE } = require('./game');
 const { chooseMove } = require('./bot');
-const { Store } = require('./db');
+const { openStore } = require('./db');
 const Clock = require('../public/clock');
 
 const PORT = Number(process.env.PORT || 3000);
+// EC2에서 Nginx 뒤에 둘 때는 HOST=127.0.0.1 로 해서 외부에서 3000번으로 바로 못 들어오게 한다
+const HOST = process.env.HOST || '0.0.0.0';
 const KOMI = Number(process.env.KOMI || 6.5);
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 
-// ── 데이터베이스 ──
-const db = new Store(path.join(DATA_DIR, 'baduk.db'));
-const imported = db.importJsonl(path.join(DATA_DIR, 'games.jsonl'));
-if (imported) console.log(`[db] 예전 대국 기록 ${imported}개를 데이터베이스로 옮겼습니다.`);
+// ── 데이터베이스 ── (서버를 켤 때 main()에서 연결: RDS(PostgreSQL) 또는 SQLite 파일)
+/** @type {import('./db').Store} */
+let db = null;
 
 /** token → { name, connId, roomCode, userId } */
 const players = new Map();
@@ -99,20 +100,27 @@ function currentUser(req) {
 }
 
 const api = {
-  // 상태 확인: 로드밸런서/모니터링이 서버 상태를 확인하는 주소
-  'GET /health': (req, res) => {
+  // 상태 확인: 로드밸런서/모니터링이 서버 상태를 확인하는 주소. DB 연결이 안 되면 503
+  'GET /health': async (req, res) => {
     const playing = [...rooms.values()].filter((r) => r.status === 'playing').length;
+    let dbOk = false;
+    try {
+      dbOk = await db.ping();
+    } catch (err) {
+      console.error('[health] DB 연결 실패:', err.message);
+    }
     sendJson(res, {
-      ok: true,
+      ok: dbOk,
+      db: { kind: db.kind, ok: dbOk },
       online: [...players.values()].filter((p) => p.connId && p.connId !== 'bot').length,
       playing,
       queue: queue.length,
       uptimeSec: Math.round(process.uptime()),
-    });
+    }, dbOk ? 200 : 503);
   },
-  'GET /api/games': (req, res) => sendJson(res, db.recentGames(20)),
-  'GET /api/leaderboard': (req, res) => sendJson(res, db.leaderboard(20)),
-  'GET /api/me': (req, res) => sendJson(res, { user: currentUser(req) }),
+  'GET /api/games': async (req, res) => sendJson(res, await db.recentGames(20)),
+  'GET /api/leaderboard': async (req, res) => sendJson(res, await db.leaderboard(20)),
+  'GET /api/me': async (req, res) => sendJson(res, { user: await currentUser(req) }),
   'GET /api/time-options': (req, res) => sendJson(res, { mainMinutes: Clock.MAIN_MINUTES, byo: Clock.BYO_OPTIONS, default: Clock.DEFAULT }),
 
   'POST /api/signup': async (req, res) => {
@@ -124,7 +132,7 @@ const api = {
     } catch (err) {
       return sendJson(res, { error: err.message }, 400);
     }
-    const token = db.createSession(user.id);
+    const token = await db.createSession(user.id);
     console.log(`[account] 회원가입: ${user.username}`);
     sendJson(res, { user }, 200, { 'Set-Cookie': sessionCookie(req, token, 30 * 86400) });
   },
@@ -134,13 +142,13 @@ const api = {
     const body = await readJson(req);
     const user = await db.verifyLogin(body.username, body.password);
     if (!user) return sendJson(res, { error: '아이디 또는 비밀번호가 맞지 않습니다.' }, 401);
-    const token = db.createSession(user.id);
+    const token = await db.createSession(user.id);
     sendJson(res, { user }, 200, { 'Set-Cookie': sessionCookie(req, token, 30 * 86400) });
   },
 
-  'POST /api/logout': (req, res) => {
+  'POST /api/logout': async (req, res) => {
     const sid = parseCookies(req.headers.cookie).sid;
-    if (sid) db.deleteSession(sid);
+    if (sid) await db.deleteSession(sid);
     sendJson(res, { ok: true }, 200, { 'Set-Cookie': sessionCookie(req, '', 0) });
   },
 };
@@ -154,9 +162,9 @@ const server = http.createServer(async (req, res) => {
     // 사용자 프로필: /api/users/아이디
     const m = url.pathname.match(/^\/api\/users\/([^/]+)$/);
     if (m && req.method === 'GET') {
-      const user = db.getUserByName(decodeURIComponent(m[1]));
+      const user = await db.getUserByName(decodeURIComponent(m[1]));
       if (!user) return sendJson(res, { error: '없는 사용자입니다.' }, 404);
-      return sendJson(res, { user, games: db.userGames(user.id, 20) });
+      return sendJson(res, { user, games: await db.userGames(user.id, 20) });
     }
     if (url.pathname.startsWith('/api/')) return sendJson(res, { error: 'Not found' }, 404);
   } catch (err) {
@@ -212,8 +220,9 @@ function colorOf(room, token) {
 function seatInfo(token) {
   if (!token) return null;
   const p = players.get(token);
-  const user = p?.userId ? db.getUser(p.userId) : null;
-  return { name: p?.name || '이름 없음', online: !!p?.connId, rating: user ? user.rating : null, member: !!user };
+  // 레이팅은 DB를 매번 읽지 않고 플레이어 정보에 기억해 둔 값을 쓴다 (로그인할 때·대국이 끝날 때 갱신)
+  const member = !!p?.userId;
+  return { name: p?.name || '이름 없음', online: !!p?.connId, rating: member ? p.rating ?? null : null, member };
 }
 
 function viewFor(room, token) {
@@ -305,7 +314,9 @@ function removeRoom(room) {
 }
 
 // 대국 종료: 레이팅 반영 → 데이터베이스에 기록 → 두 사람에게 결과 전송
-function finish(room) {
+// 상태는 바로 'finished'로 바꿔서(두 번 끝나지 않게) DB 작업이 끝나기를 기다린 뒤 결과를 보낸다.
+// 부르는 쪽은 기다리지 않아도 된다 (오류는 여기서 기록하고 넘어감).
+async function finish(room) {
   clearTimeout(room.botTimer);
   room.botTimer = null;
   room.status = 'finished';
@@ -313,8 +324,15 @@ function finish(room) {
   const g = room.game;
   const winner = g.result.winner === BLACK ? 'black' : 'white';
   try {
-    if (room.rated) room.ratings = db.applyRatedResult(room.userIds[BLACK], room.userIds[WHITE], winner);
-    db.saveGame({
+    if (room.rated) {
+      room.ratings = await db.applyRatedResult(room.userIds[BLACK], room.userIds[WHITE], winner);
+      // 기억해 둔 레이팅도 새 값으로
+      for (const [color, key] of [[BLACK, 'black'], [WHITE, 'white']]) {
+        const p = players.get(room.colors[color]);
+        if (p && p.userId === room.userIds[color]) p.rating = room.ratings[key].after;
+      }
+    }
+    await db.saveGame({
       code: room.code,
       type: room.type,
       size: g.size,
@@ -360,8 +378,8 @@ function leaveCurrent(token) {
 }
 
 function ratingOf(token) {
-  const id = players.get(token)?.userId;
-  return id ? db.getUser(id)?.rating ?? 1500 : 1500;
+  const p = players.get(token);
+  return p?.userId ? p.rating ?? 1500 : 1500;
 }
 
 // ───────────────────── 이벤트 처리 (클라이언트 → 서버) ─────────────────────
@@ -400,9 +418,11 @@ const handlers = {
     if (conn.user) {
       p.userId = conn.user.id;
       p.name = conn.user.username; // 회원은 아이디가 곧 이름
+      p.rating = conn.user.rating;
     } else {
       if (p.userId) p.name = `손님${Math.floor(1000 + Math.random() * 9000)}`; // 로그아웃함
       p.userId = null;
+      p.rating = null;
       if (data.name) p.name = cleanName(data.name);
     }
 
@@ -539,13 +559,20 @@ attachWebSocket(server, '/ws', (ws, req) => {
     id: nextConnId++,
     ws,
     token: null,
-    // 웹소켓 연결을 열 때 브라우저가 보낸 로그인 쿠키로 누구인지 확인
-    user: db.getSessionUser(parseCookies(req.headers.cookie).sid),
+    user: null,
     emit: (e, d) => ws.send(JSON.stringify({ e, d })),
   };
   conns.set(conn.id, conn);
+  // 웹소켓 연결을 열 때 브라우저가 보낸 로그인 쿠키로 누구인지 확인 (DB 조회).
+  // 조회가 끝나기 전에 온 메시지는 끝날 때까지 기다렸다가 온 순서대로 처리한다.
+  const ready = db
+    .getSessionUser(parseCookies(req.headers.cookie).sid)
+    .then((user) => {
+      conn.user = user;
+    })
+    .catch((err) => console.error('[db] 세션 확인 실패:', err.message));
 
-  ws.on('message', (text) => {
+  ws.on('message', async (text) => {
     let msg;
     try {
       msg = JSON.parse(text);
@@ -554,6 +581,8 @@ attachWebSocket(server, '/ws', (ws, req) => {
     }
     const fn = handlers[msg && msg.e];
     if (!fn || !Object.prototype.hasOwnProperty.call(handlers, msg.e)) return;
+    await ready;
+    if (!conns.has(conn.id)) return; // 기다리는 사이 연결이 끊김
     try {
       const result = fn(conn, msg.d);
       if (msg.ack) ws.send(JSON.stringify({ ack: msg.ack, d: result ?? null }));
@@ -613,14 +642,35 @@ setInterval(() => {
   }
 }, 60 * 1000);
 
-// 서버를 끌 때 데이터베이스를 안전하게 닫기
+// 6시간마다: 만료된 로그인 세션 삭제
+setInterval(() => {
+  db.deleteExpiredSessions().catch((err) => console.error('[db] 세션 정리 실패:', err.message));
+}, 6 * 60 * 60 * 1000).unref();
+
+// 서버를 끌 때(systemctl stop 등) 데이터베이스 연결을 안전하게 닫기
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    try { db.close(); } catch { /* 이미 닫힘 */ }
+  process.on(sig, async () => {
+    server.close();
+    try { await db?.close(); } catch { /* 이미 닫힘 */ }
     process.exit(0);
   });
 }
 
-server.listen(PORT, () => {
-  console.log(`온라인 바둑 서버 실행 중: http://localhost:${PORT}  (데이터베이스: ${path.join(DATA_DIR, 'baduk.db')})`);
-});
+// 서버 시작: DB에 먼저 연결하고(표가 없으면 만듦), 성공하면 요청을 받기 시작한다.
+async function main() {
+  try {
+    db = await openStore({ sqliteFile: path.join(DATA_DIR, 'baduk.db') });
+  } catch (err) {
+    console.error('[db] 데이터베이스에 연결할 수 없습니다:', err.message);
+    console.error('      RDS 엔드포인트·사용자·비밀번호(DB_*), 보안 그룹(EC2 → RDS 5432 허용)을 확인해 주세요.');
+    process.exit(1);
+  }
+  const imported = await db.importJsonl(path.join(DATA_DIR, 'games.jsonl'));
+  if (imported) console.log(`[db] 예전 대국 기록 ${imported}개를 데이터베이스로 옮겼습니다.`);
+  await db.deleteExpiredSessions().catch(() => {});
+  server.listen(PORT, HOST, () => {
+    console.log(`온라인 바둑 서버 실행 중: http://localhost:${PORT}  (데이터베이스: ${db.label})`);
+  });
+}
+
+main();

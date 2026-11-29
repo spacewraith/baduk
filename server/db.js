@@ -1,17 +1,19 @@
-// 데이터베이스 — Node.js에 내장된 SQLite(node:sqlite)를 쓴다. 별도 설치가 필요 없다.
-// 파일: data/baduk.db  (DATA_DIR 환경변수로 위치 변경)
+// 데이터베이스 — 계정 · 로그인 세션 · 대국 기록 · 레이팅
+//
+// 어떤 DB를 쓸지는 환경변수로 정한다.
+//   DATABASE_URL 또는 DB_HOST가 있으면 → PostgreSQL (AWS RDS)            server/db-postgres.js
+//   없으면                              → SQLite 파일 data/baduk.db (개발용)  server/db-sqlite.js
+// 두 드라이버는 모양이 같아서, 아래 Store의 SQL 한 벌로 둘 다 동작한다.
 //
 // 테이블
 //   users     계정: 아이디, 비밀번호 해시, 레이팅, 전적
 //   sessions  로그인 상태 (브라우저 쿠키의 토큰 ↔ 사용자)
 //   games     끝난 대국: 대국자, 결과, 기보, 레이팅 변화
 //
-// 클라우드에서 AWS RDS(MySQL/PostgreSQL) 같은 DB로 옮길 때는 이 파일의 함수들만 같은 이름으로 다시 구현하면 된다.
+// Store의 함수는 모두 async(Promise를 돌려줌)다. RDS는 네트워크 너머에 있기 때문.
 
 const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
-const { DatabaseSync } = require('node:sqlite');
 
 const INITIAL_RATING = 1500;
 const SESSION_DAYS = 30;
@@ -50,70 +52,34 @@ async function checkPassword(password, salt, hash) {
 const USERNAME_RE = /^[A-Za-z0-9가-힣_]{2,16}$/;
 
 class Store {
-  constructor(file) {
-    if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
-    this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-    this.migrate();
+  /** @param driver SqliteDriver | PostgresDriver */
+  constructor(driver) {
+    this.driver = driver;
+    this.kind = driver.kind;
+    this.label = driver.label;
   }
 
-  migrate() {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS users (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        username    TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-        pass_hash   TEXT    NOT NULL,
-        pass_salt   TEXT    NOT NULL,
-        rating      INTEGER NOT NULL DEFAULT ${INITIAL_RATING},
-        games       INTEGER NOT NULL DEFAULT 0,
-        wins        INTEGER NOT NULL DEFAULT 0,
-        losses      INTEGER NOT NULL DEFAULT 0,
-        created_at  TEXT    NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS sessions (
-        token       TEXT    PRIMARY KEY,
-        user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        created_at  TEXT    NOT NULL,
-        expires_at  TEXT    NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS games (
-        id              INTEGER PRIMARY KEY AUTOINCREMENT,
-        code            TEXT,
-        type            TEXT    NOT NULL,           -- quick | invite | bot
-        size            INTEGER NOT NULL,
-        komi            REAL    NOT NULL,
-        time_control    TEXT,                       -- "10분 + 초읽기 30초 3회"
-        black_user_id   INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        white_user_id   INTEGER REFERENCES users(id) ON DELETE SET NULL,
-        black_name      TEXT    NOT NULL,
-        white_name      TEXT    NOT NULL,
-        winner          TEXT    NOT NULL,           -- black | white
-        reason          TEXT    NOT NULL,
-        move_count      INTEGER NOT NULL,
-        moves           TEXT    NOT NULL,           -- JSON 배열 ["3,15","pass",...]
-        rated           INTEGER NOT NULL DEFAULT 0,
-        black_rating_before INTEGER, black_rating_after INTEGER,
-        white_rating_before INTEGER, white_rating_after INTEGER,
-        started_at      TEXT,
-        ended_at        TEXT    NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS games_ended ON games(ended_at DESC);
-      CREATE INDEX IF NOT EXISTS games_black ON games(black_user_id);
-      CREATE INDEX IF NOT EXISTS games_white ON games(white_user_id);
-      CREATE INDEX IF NOT EXISTS users_rating ON users(rating DESC);
-    `);
+  async init() {
+    await this.driver.migrate(INITIAL_RATING);
+    return this;
+  }
+
+  // 연결 확인 (/health 에서 사용)
+  async ping() {
+    await this.driver.get('SELECT 1 AS ok');
+    return true;
   }
 
   // 예전 버전이 저장한 data/games.jsonl 기록을 한 번만 옮겨 온다.
-  importJsonl(file) {
+  async importJsonl(file) {
     if (!fs.existsSync(file)) return 0;
-    if (this.db.prepare('SELECT COUNT(*) AS n FROM games').get().n > 0) return 0;
+    if ((await this.driver.get('SELECT COUNT(*) AS n FROM games')).n > 0) return 0;
     const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
     let n = 0;
     for (const line of lines) {
       try {
         const g = JSON.parse(line);
-        this.saveGame({
+        await this.saveGame({
           code: g.code, type: g.type || 'quick', size: g.size || 19, komi: g.komi ?? 6.5, timeControl: null,
           blackName: g.black, whiteName: g.white, winner: g.winner, reason: g.reason,
           moves: g.moves || [], startedAt: g.startedAt, endedAt: g.endedAt || new Date().toISOString(),
@@ -130,16 +96,24 @@ class Store {
     password = String(password || '');
     if (!USERNAME_RE.test(username)) throw new Error('아이디는 2~16자의 한글, 영문, 숫자, _만 쓸 수 있습니다.');
     if (password.length < 6 || password.length > 100) throw new Error('비밀번호는 6자 이상이어야 합니다.');
-    if (this.getUserByName(username)) throw new Error('이미 있는 아이디입니다.');
+    if (await this.getUserByName(username)) throw new Error('이미 있는 아이디입니다.');
     const { salt, hash } = await hashPassword(password);
-    const info = this.db
-      .prepare('INSERT INTO users (username, pass_hash, pass_salt, created_at) VALUES (?, ?, ?, ?)')
-      .run(username, hash, salt, new Date().toISOString());
-    return this.getUser(Number(info.lastInsertRowid));
+    let row;
+    try {
+      row = await this.driver.get(
+        'INSERT INTO users (username, pass_hash, pass_salt, created_at) VALUES (?, ?, ?, ?) RETURNING id',
+        [username, hash, salt, new Date().toISOString()]
+      );
+    } catch (err) {
+      // 두 사람이 거의 동시에 같은 아이디로 가입한 경우
+      if (this.driver.isUniqueViolation(err)) throw new Error('이미 있는 아이디입니다.');
+      throw err;
+    }
+    return this.getUser(Number(row.id));
   }
 
   async verifyLogin(username, password) {
-    const row = this.db.prepare('SELECT * FROM users WHERE username = ?').get(String(username || '').trim());
+    const row = await this.driver.get('SELECT * FROM users WHERE LOWER(username) = LOWER(?)', [String(username || '').trim()]);
     if (!row) {
       await hashPassword(String(password || ''), 'x'); // 없는 아이디도 같은 시간이 걸리게 (아이디 존재 여부 추측 방지)
       return null;
@@ -148,97 +122,123 @@ class Store {
     return ok ? publicUser(row) : null;
   }
 
-  getUser(id) {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  async getUser(id) {
+    const row = await this.driver.get('SELECT * FROM users WHERE id = ?', [id]);
     return row ? publicUser(row) : null;
   }
 
-  getUserByName(username) {
-    const row = this.db.prepare('SELECT * FROM users WHERE username = ?').get(String(username || '').trim());
+  async getUserByName(username) {
+    const row = await this.driver.get('SELECT * FROM users WHERE LOWER(username) = LOWER(?)', [String(username || '').trim()]);
     return row ? publicUser(row) : null;
   }
 
   // ── 로그인 세션 ──
-  createSession(userId) {
+  async createSession(userId) {
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date();
     const expires = new Date(now.getTime() + SESSION_DAYS * 86400000);
-    this.db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
-      .run(token, userId, now.toISOString(), expires.toISOString());
+    await this.driver.run('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)', [
+      token, userId, now.toISOString(), expires.toISOString(),
+    ]);
     return token;
   }
 
-  getSessionUser(token) {
-    if (!token) return null;
-    const row = this.db
-      .prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires_at > ?')
-      .get(token, new Date().toISOString());
+  async getSessionUser(token) {
+    if (!token || typeof token !== 'string') return null;
+    const row = await this.driver.get(
+      'SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires_at > ?',
+      [token, new Date().toISOString()]
+    );
     return row ? publicUser(row) : null;
   }
 
-  deleteSession(token) {
-    this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  async deleteSession(token) {
+    await this.driver.run('DELETE FROM sessions WHERE token = ?', [token]);
+  }
+
+  // 만료된 세션 정리 (서버가 주기적으로 부름)
+  async deleteExpiredSessions() {
+    await this.driver.run('DELETE FROM sessions WHERE expires_at <= ?', [new Date().toISOString()]);
   }
 
   // ── 대국 기록 ──
-  saveGame(g) {
-    const info = this.db.prepare(`
+  async saveGame(g) {
+    const row = await this.driver.get(`
       INSERT INTO games (code, type, size, komi, time_control, black_user_id, white_user_id, black_name, white_name,
         winner, reason, move_count, moves, rated, black_rating_before, black_rating_after,
         white_rating_before, white_rating_after, started_at, ended_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, [
       g.code ?? null, g.type, g.size, g.komi, g.timeControl ?? null, g.blackUserId ?? null, g.whiteUserId ?? null,
       g.blackName, g.whiteName, g.winner, g.reason, g.moves.length, JSON.stringify(g.moves), g.rated ? 1 : 0,
       g.ratings?.black.before ?? null, g.ratings?.black.after ?? null,
       g.ratings?.white.before ?? null, g.ratings?.white.after ?? null,
-      g.startedAt ?? null, g.endedAt ?? new Date().toISOString()
-    );
-    return Number(info.lastInsertRowid);
+      g.startedAt ?? null, g.endedAt ?? new Date().toISOString(),
+    ]);
+    return Number(row.id);
   }
 
   /**
    * 레이팅 대국 결과 반영: 두 사람의 레이팅과 전적을 한 번에(트랜잭션) 바꾼다.
+   * PostgreSQL에서는 두 사람의 행을 잠가서(FOR UPDATE) 동시에 반영돼도 값이 꼬이지 않는다.
    * @returns {{black:{before,after}, white:{before,after}}}
    */
-  applyRatedResult(blackUserId, whiteUserId, winner) {
-    this.db.exec('BEGIN');
-    try {
-      const b = this.db.prepare('SELECT * FROM users WHERE id = ?').get(blackUserId);
-      const w = this.db.prepare('SELECT * FROM users WHERE id = ?').get(whiteUserId);
+  async applyRatedResult(blackUserId, whiteUserId, winner) {
+    return this.driver.transaction(async (tx) => {
+      const rows = await tx.all(`SELECT * FROM users WHERE id IN (?, ?) ORDER BY id${this.driver.forUpdate}`, [blackUserId, whiteUserId]);
+      const b = rows.find((r) => r.id === blackUserId);
+      const w = rows.find((r) => r.id === whiteUserId);
+      if (!b || !w) throw new Error('레이팅을 반영할 사용자를 찾을 수 없습니다.');
       const [win, lose] = winner === 'black' ? [b, w] : [w, b];
       const next = eloUpdate(win, lose);
-      const upd = this.db.prepare('UPDATE users SET rating = ?, games = games + 1, wins = wins + ?, losses = losses + ? WHERE id = ?');
-      upd.run(next.winner, 1, 0, win.id);
-      upd.run(next.loser, 0, 1, lose.id);
-      this.db.exec('COMMIT');
+      const upd = 'UPDATE users SET rating = ?, games = games + 1, wins = wins + ?, losses = losses + ? WHERE id = ?';
+      await tx.run(upd, [next.winner, 1, 0, win.id]);
+      await tx.run(upd, [next.loser, 0, 1, lose.id]);
       const after = (u) => (u.id === win.id ? next.winner : next.loser);
       return { black: { before: b.rating, after: after(b) }, white: { before: w.rating, after: after(w) } };
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
-  recentGames(limit = 20) {
-    return this.db.prepare('SELECT * FROM games ORDER BY ended_at DESC, id DESC LIMIT ?').all(limit).map(publicGame);
+  async recentGames(limit = 20) {
+    const rows = await this.driver.all('SELECT * FROM games ORDER BY ended_at DESC, id DESC LIMIT ?', [limit]);
+    return rows.map(publicGame);
   }
 
-  userGames(userId, limit = 20) {
-    return this.db
-      .prepare('SELECT * FROM games WHERE black_user_id = ? OR white_user_id = ? ORDER BY ended_at DESC, id DESC LIMIT ?')
-      .all(userId, userId, limit)
-      .map(publicGame);
+  async userGames(userId, limit = 20) {
+    const rows = await this.driver.all(
+      'SELECT * FROM games WHERE black_user_id = ? OR white_user_id = ? ORDER BY ended_at DESC, id DESC LIMIT ?',
+      [userId, userId, limit]
+    );
+    return rows.map(publicGame);
   }
 
-  leaderboard(limit = 20) {
-    return this.db
-      .prepare('SELECT * FROM users WHERE games > 0 ORDER BY rating DESC, wins DESC, id ASC LIMIT ?')
-      .all(limit)
-      .map(publicUser);
+  async leaderboard(limit = 20) {
+    const rows = await this.driver.all('SELECT * FROM users WHERE games > 0 ORDER BY rating DESC, wins DESC, id ASC LIMIT ?', [limit]);
+    return rows.map(publicUser);
   }
 
-  close() {
-    this.db.close();
+  async close() {
+    await this.driver.close();
+  }
+}
+
+/**
+ * 환경변수를 보고 DB를 골라 연결하고 표를 만든다.
+ * @param {{ sqliteFile?: string, env?: object }} opts  sqliteFile: PostgreSQL 설정이 없을 때 쓸 SQLite 파일
+ */
+async function openStore({ sqliteFile = ':memory:', env = process.env } = {}) {
+  const { configFromEnv, PostgresDriver } = require('./db-postgres');
+  const pgConfig = configFromEnv(env);
+  let driver;
+  if (pgConfig) driver = new PostgresDriver(pgConfig);
+  else {
+    const { SqliteDriver } = require('./db-sqlite');
+    driver = new SqliteDriver(sqliteFile);
+  }
+  try {
+    return await new Store(driver).init();
+  } catch (err) {
+    await driver.close().catch(() => {});
+    throw err;
   }
 }
 
@@ -257,4 +257,4 @@ function publicGame(r) {
   };
 }
 
-module.exports = { Store, eloUpdate, expectedScore, INITIAL_RATING };
+module.exports = { Store, openStore, eloUpdate, expectedScore, INITIAL_RATING };

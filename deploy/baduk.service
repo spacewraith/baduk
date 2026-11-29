@@ -1,0 +1,27 @@
+# systemd 서비스: EC2가 켜지면 바둑 서버를 자동으로 실행하고, 죽으면 다시 살린다.
+# 설치: sudo cp deploy/baduk.service /etc/systemd/system/ && sudo systemctl enable --now baduk
+# 로그: journalctl -u baduk -f
+[Unit]
+Description=Online Baduk game server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=baduk
+Group=baduk
+WorkingDirectory=/opt/baduk
+EnvironmentFile=/etc/baduk.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node server/index.js
+Restart=always
+RestartSec=3
+# 보안: 이 서비스는 /opt/baduk/data 말고는 쓰지 못하게
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/baduk/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

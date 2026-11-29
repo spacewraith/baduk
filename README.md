@@ -17,7 +17,7 @@
 
 | 기능 | 내용 |
 |---|---|
-| 데이터베이스 | Node.js 내장 **SQLite**(`node:sqlite`)로 `data/baduk.db` 파일에 저장. 테이블 3개: `users`(계정·레이팅·전적), `sessions`(로그인 상태), `games`(대국 기록·기보·레이팅 변화). 예전 `data/games.jsonl` 기록은 처음 실행할 때 자동으로 옮겨짐 (`server/db.js`) |
+| 데이터베이스 | 운영은 **AWS RDS for PostgreSQL**, 내 컴퓨터에서는 Node.js 내장 **SQLite**(`data/baduk.db`). 테이블 3개: `users`(계정·레이팅·전적), `sessions`(로그인 상태), `games`(대국 기록·기보·레이팅 변화). 예전 `data/games.jsonl` 기록은 처음 실행할 때 자동으로 옮겨짐 (`server/db.js`) |
 | 계정 | 회원가입 · 로그인 · 로그아웃. 비밀번호는 **scrypt 해시**로만 저장(원문 저장 안 함). 로그인 상태는 `HttpOnly` 쿠키로 유지(30일), 웹소켓 연결 때 쿠키로 사용자 확인. 로그인 시도는 IP당 5분에 20번으로 제한. 로그인 안 해도 손님으로 대국 가능 |
 | 레이팅 | **Elo** 방식. 처음 1500점, 처음 20판은 K=40 그 뒤 K=24. 회원 두 명이 둔 **빠른 대전**만 반영(방 초대=친선, 봇=연습). 결과 화면에 `1500 → 1520 (+20)` 표시, 로비에 랭킹 Top 10, 이름을 누르면 프로필(레이팅·전적·승률·최근 대국). 빠른 대전은 같은 설정을 고른 사람 중 레이팅이 가장 가까운 사람과 연결 |
 | 시간 설정 | 로비의 **대국 설정**에서 판 크기(9·13·19줄), 기본 시간(없음·1·3·5·10·20·30분), 초읽기(없음·10초/20초/30초 3회·30초 5회·60초 3회)를 고름. 빠른 대전·방 만들기·봇 대전 모두 적용. 빠른 대전은 같은 설정끼리만 매칭. 시간 규칙은 서버와 화면이 같은 파일(`public/clock.js`)을 씀 |
@@ -54,47 +54,84 @@
 
 **규칙 판정은 모두 서버에서** 합니다. 화면은 서버가 보내 준 판 상태를 그리기만 하므로 두 사람의 판이 어긋나지 않습니다.
 
+## 서비스 구성 (AWS EC2 + RDS)
+
+```
+ 브라우저 ──HTTP/WebSocket(80, 443)──▶ EC2 (Ubuntu)
+                                        ├─ Nginx        80/443 → 127.0.0.1:3000, /ws 웹소켓 중계
+                                        └─ Node.js 서버  server/index.js  (systemd 서비스 'baduk')
+                                               │  매칭 · 방 · 진행 중 대국: 서버 메모리
+                                               │
+                                               └──5432 (SSL)──▶ RDS for PostgreSQL (사설 서브넷, 외부 접속 불가)
+                                                                 users · sessions · games
+```
+
+- **EC2**: 웹 화면 배포, 매칭, 실시간 대국(웹소켓)을 맡습니다. 진행 중인 대국은 서버 메모리에 있습니다.
+- **RDS (PostgreSQL)**: 계정, 로그인 세션, 끝난 대국 기록, 레이팅을 저장합니다. EC2를 다시 만들거나 재시작해도 데이터가 남습니다. 자동 백업도 됩니다.
+- DB는 환경변수로 고릅니다. `DB_HOST`(또는 `DATABASE_URL`)가 있으면 **PostgreSQL(RDS)**을 쓰고, 없으면 내 컴퓨터용 **SQLite 파일**(`data/baduk.db`)을 씁니다. 코드는 한 벌이고, SQL은 `server/db.js`에 있습니다.
+
 ## 실행 방법 (내 컴퓨터)
 
-Node.js **22.13 이상**만 있으면 됩니다 (데이터베이스로 Node.js 내장 SQLite를 쓰기 때문). **외부 패키지가 없어서 `npm install`이 필요 없습니다.**
-실행하면 `ExperimentalWarning: SQLite is an experimental feature` 경고가 한 줄 나올 수 있는데, 정상입니다.
+Node.js **22.13 이상**이 필요합니다.
 
 ```bash
-node server/index.js
-# 또는 npm start
+npm install          # PostgreSQL 드라이버(pg) 설치
+node server/index.js # 또는 npm start  → DB 설정이 없으면 SQLite(data/baduk.db) 사용
 ```
+
+`ExperimentalWarning: SQLite is an experimental feature` 경고가 한 줄 나올 수 있는데, 정상입니다.
 
 브라우저에서 http://localhost:3000 을 두 개(일반 창 + 시크릿 창) 열고, 양쪽에서 **빠른 대전**을 누르면 대국이 시작됩니다.
 
-규칙 테스트: `npm test`
+테스트: `npm test` (SQLite). PostgreSQL로도 확인하려면 테스트 전용 DB를 만들고 아래처럼 실행합니다. 이 DB의 표는 테스트가 비우니 주의하세요.
+
+```bash
+TEST_DATABASE_URL=postgres://user:pass@localhost:5432/baduk_test npm test
+```
 
 ### 설정 (환경변수)
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `PORT` | 3000 | 서버 포트 |
+| `HOST` | 0.0.0.0 | 받을 주소. EC2에서 Nginx 뒤에 둘 때는 `127.0.0.1` |
 | `KOMI` | 6.5 | 덤 |
-| `DATA_DIR` | `./data` | 데이터베이스 파일(`baduk.db`) 폴더 |
+| `DATA_DIR` | `./data` | SQLite 파일, 예전 `games.jsonl` 위치 |
+| `DB_HOST` | (없음) | RDS 엔드포인트. **있으면 PostgreSQL 사용** |
+| `DB_PORT` / `DB_NAME` | 5432 / baduk | |
+| `DB_USER` / `DB_PASSWORD` | | RDS 마스터(또는 앱 전용) 사용자 |
+| `DATABASE_URL` | | `postgres://user:pass@host:5432/baduk`. `DB_*` 대신 한 줄로 쓸 때 |
+| `DB_SSL` | 자동 | `verify`(인증서 확인, 권장), `require`(암호화만), `off` 중 하나. `DB_SSL_CA`가 있으면 verify, 원격 호스트면 require, localhost면 off |
+| `DB_SSL_CA` | | RDS 인증서 묶음 파일 (`global-bundle.pem`) |
+| `DB_POOL_MAX` | 10 | DB 연결 수 |
 
-(판 크기와 시간은 이제 로비에서 고릅니다)
+예시는 [`.env.example`](.env.example)에 있습니다.
 
 ## 폴더 구조
 
 ```
 server/
-  index.js   게임 서버: 화면 파일 배포, 매칭, 방 관리, 실시간 동기화
-  game.js    바둑 규칙 엔진 (착수·따내기·금지수·계가·시계)
-  bot.js     바둑 봇 (쉬움/보통)
-  ws.js      웹소켓 서버 (외부 라이브러리 없이 구현)
-  db.js      데이터베이스 (SQLite): 계정·세션·대국 기록·레이팅 — 클라우드 DB로 바꿀 때 이 파일만 수정
+  index.js        게임 서버: 화면 파일 배포, 매칭, 방 관리, 실시간 동기화
+  game.js         바둑 규칙 엔진 (착수·따내기·금지수·계가·시계)
+  bot.js          바둑 봇 (쉬움/보통)
+  ws.js           웹소켓 서버 (외부 라이브러리 없이 구현)
+  db.js           데이터베이스: 계정·세션·대국 기록·레이팅 (SQL 한 벌, 아래 드라이버 중 하나로 실행)
+  db-postgres.js  PostgreSQL(RDS) 드라이버 — 연결 풀, SSL, 트랜잭션
+  db-sqlite.js    SQLite 드라이버 (개발용)
 public/
   index.html, style.css, app.js   브라우저 화면 (로비 / 대기 / 대국)
   clock.js     시간 규칙 (기본 시간 + 초읽기) — 서버도 같은 파일을 씀
   sound.js     바둑돌 소리 · 초읽기 음성
   scene3d.js   3D 대국 장면 (WebGL)
+scripts/
+  sqlite-to-postgres.js   기존 SQLite 데이터를 RDS로 옮기기 (한 번만)
+deploy/
+  setup-ec2.sh        EC2 설치 스크립트 (Node.js·Nginx·systemd·RDS 인증서)
+  baduk.service       systemd 서비스 (자동 시작·재시작)
+  nginx-baduk.conf    Nginx 설정 (80 → 3000, 웹소켓)
 test/
   game.test.js   규칙 · 초읽기 시계 테스트
-  db.test.js     회원가입 · 로그인 · Elo 레이팅 테스트
+  db.test.js     회원가입 · 로그인 · Elo 레이팅 테스트 (SQLite, 선택적으로 PostgreSQL)
   bot.test.js    봇 테스트 (따내기·단수 탈출·끝까지 두기·난이도 차이)
 ```
 
@@ -104,54 +141,121 @@ test/
 2. `index.js`가 받아서 `game.js`의 `play()` 호출
 3. `game.js`가 차례·금지수 검사, 따낸 돌 계산 (규칙 위반이면 그 사람에게만 알림)
 4. `index.js`가 두 사람에게 새 판 상태(`state`) 전송 → 양쪽 화면 갱신
-5. 대국이 끝나면 `db.js`가 레이팅을 반영하고 기록을 데이터베이스에 저장
+5. 대국이 끝나면 `db.js`가 RDS에 레이팅을 반영하고(트랜잭션 + 행 잠금) 기록을 저장
 
-## 클라우드 배포 (AWS EC2 예시)
+## AWS 배포 (EC2 + RDS)
 
-1. **EC2 인스턴스 생성** — Amazon Linux 2023 또는 Ubuntu, t2.micro/t3.micro(프리 티어)
-2. **보안 그룹** — 인바운드 규칙에 TCP `3000`(또는 80) 허용, SSH `22`는 내 IP만
-3. **Node.js 설치 후 코드 올리기**
-   ```bash
-   # Ubuntu 예시
-   curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-   sudo apt-get install -y nodejs git
-   git clone <우리 저장소 주소> baduk-online && cd baduk-online
-   ```
-4. **서버를 계속 실행되게 하기** (터미널을 닫아도 유지)
-   ```bash
-   sudo npm install -g pm2
-   pm2 start server/index.js --name baduk
-   pm2 save && pm2 startup
-   ```
-5. 브라우저에서 `http://<EC2 퍼블릭 IP>:3000` 접속 → 친구에게 초대 링크 공유
+리전은 서울(`ap-northeast-2`) 기준입니다. 프리 티어 범위에서 할 수 있습니다.
 
-### Docker로 배포할 때
+### 1. 보안 그룹 2개 만들기 (VPC → 보안 그룹)
+
+| 이름 | 인바운드 규칙 |
+|---|---|
+| `baduk-web-sg` (EC2용) | HTTP 80: 0.0.0.0/0 · HTTPS 443: 0.0.0.0/0 · SSH 22: **내 IP만** |
+| `baduk-db-sg` (RDS용) | PostgreSQL 5432: 소스 = **`baduk-web-sg`** (IP가 아니라 보안 그룹 지정) |
+
+이렇게 하면 DB에는 EC2만 접속할 수 있습니다.
+
+### 2. RDS 만들기 (RDS → 데이터베이스 생성)
+
+- 엔진: **PostgreSQL** (16 이상), 템플릿: **프리 티어**
+- DB 인스턴스 식별자: `baduk-db`, 마스터 사용자: `baduk_admin`, 비밀번호를 정해서 적어 두기
+  (`$`, `'`, `"`, 공백이 없는 비밀번호를 권장합니다. 설정 파일에서 문제가 될 수 있습니다.)
+- 인스턴스 클래스: `db.t4g.micro` (또는 `db.t3.micro`), 스토리지 20GB
+- 연결: 퍼블릭 액세스 **아니요**, VPC 보안 그룹은 `baduk-db-sg`
+- 추가 구성 → **초기 데이터베이스 이름: `baduk`** (꼭 입력하세요. 비우면 DB가 만들어지지 않습니다)
+- 자동 백업은 켜 둡니다 (기본 7일).
+- 만들어지면 **엔드포인트**를 복사합니다. 예: `baduk-db.xxxxxxxx.ap-northeast-2.rds.amazonaws.com`
+
+표(users, sessions, games)는 서버가 처음 켜질 때 자동으로 만듭니다.
+
+### 3. EC2 만들기 (EC2 → 인스턴스 시작)
+
+- AMI: **Ubuntu Server 24.04 LTS**, 유형: `t3.micro` (또는 `t2.micro`)
+- 키 페어 생성, 보안 그룹은 `baduk-web-sg`, **RDS와 같은 VPC**
+- (권장) 탄력적 IP를 할당해 연결하면, 인스턴스를 껐다 켜도 주소가 바뀌지 않습니다.
+
+### 4. EC2에 설치
+
+```bash
+ssh -i 내키.pem ubuntu@<EC2 퍼블릭 IP>
+git clone <우리 저장소 주소> baduk && cd baduk
+sudo bash deploy/setup-ec2.sh
+```
+
+스크립트가 Node.js 22, Nginx, psql을 설치합니다. 그다음 코드를 `/opt/baduk`에 복사하고, RDS 인증서를 내려받고, systemd 서비스와 Nginx 설정을 등록합니다.
+처음 실행하면 설정 파일 `/etc/baduk.env`를 만들어 줍니다. 이 파일에 RDS 정보를 채웁니다.
+
+```bash
+sudo nano /etc/baduk.env    # DB_HOST=엔드포인트, DB_USER, DB_PASSWORD 채우기
+sudo systemctl restart baduk
+curl http://localhost/health
+# {"ok":true,"db":{"kind":"postgres","ok":true},...}  ← RDS 연결 성공
+```
+
+브라우저에서 `http://<EC2 퍼블릭 IP>` 로 접속합니다. 포트 번호는 붙이지 않습니다. 80번 포트의 Nginx가 요청을 받습니다.
+
+**연결이 안 될 때**: `journalctl -u baduk -n 50`으로 로그를 봅니다. 대부분 원인은 둘 중 하나입니다.
+- `baduk-db-sg`의 인바운드 소스가 `baduk-web-sg`가 아닌 경우
+- 엔드포인트·비밀번호 오타
+
+직접 확인하려면 다음 명령을 씁니다.
+`psql "host=<엔드포인트> dbname=baduk user=baduk_admin sslmode=verify-full sslrootcert=/opt/baduk/certs/global-bundle.pem"`
+
+### 5. 기존 데이터 옮기기 (선택, 한 번만)
+
+내 컴퓨터에서 쓰던 `data/baduk.db`의 계정, 레이팅, 대국 기록을 RDS로 옮깁니다. 스크립트는 RDS의 표가 비어 있을 때만 동작합니다.
+
+```bash
+cd /opt/baduk
+sudo -u baduk bash -c 'set -a; . /etc/baduk.env; set +a; node scripts/sqlite-to-postgres.js data/baduk.db'
+sudo systemctl restart baduk
+```
+
+### 6. 코드 업데이트 배포
+
+```bash
+cd ~/baduk && git pull && sudo bash deploy/setup-ec2.sh   # 설정 파일은 그대로 두고 코드만 바꾼 뒤 재시작
+```
+
+### 7. HTTPS (도메인이 있을 때)
+
+Route 53 등에서 도메인 A 레코드를 EC2 탄력적 IP로 연결한 뒤 아래 명령을 실행합니다.
+
+```bash
+sudo apt-get install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d 내도메인.com
+```
+
+화면은 자동으로 `wss://`로 웹소켓에 연결하고, 로그인 쿠키에는 `Secure`가 붙습니다(Nginx가 `X-Forwarded-Proto`를 전달).
+
+### 운영 · 모니터링
+
+- 서버 로그: `journalctl -u baduk -f`, 재시작: `sudo systemctl restart baduk`
+- `GET /health`는 DB 연결까지 확인합니다. DB가 끊기면 **503**을 돌려주므로 ALB 헬스체크나 CloudWatch Synthetics에 쓸 수 있습니다.
+- RDS 화면의 모니터링 탭에서 CPU, 연결 수, 저장 공간을 확인합니다. 백업과 스냅샷은 RDS가 자동으로 합니다.
+- 비밀번호는 `/etc/baduk.env`(권한 640, root:baduk)에만 있고 git에는 올라가지 않습니다(`.gitignore`). 더 안전하게 하려면 AWS Secrets Manager에 두고 EC2 IAM 역할로 읽게 할 수 있습니다.
+
+### Docker로 실행할 때
 
 ```bash
 docker build -t baduk-online .
-docker run -d -p 80:3000 -v $(pwd)/data:/app/data --name baduk baduk-online
+docker run -d -p 80:3000 --env-file /etc/baduk.env -e HOST=0.0.0.0 \
+  -v /opt/baduk/certs:/opt/baduk/certs:ro --name baduk baduk-online
 ```
-
-ECS, Cloud Run, Azure Container Apps 등 컨테이너 서비스에도 그대로 올릴 수 있습니다. (웹소켓을 지원하는 서비스여야 합니다.)
-
-### 상태 확인
-
-- `GET /health` → `{"ok":true,"online":접속자 수,"playing":진행 중 대국 수,...}` — 로드밸런서 헬스체크, CloudWatch 모니터링에 사용
-- `GET /api/games` → 최근 대국 기록 20개
 
 ## 다음 단계 (아이디어)
 
-- **클라우드 DB 연동**: `db.js`의 함수들을 같은 이름으로 RDS(MySQL/PostgreSQL)용으로 다시 구현해서 교체 (서버 여러 대가 같은 DB를 쓰게 됨)
-- **HTTPS**: 도메인 연결 후 Nginx + Let's Encrypt, 또는 ALB + ACM 인증서 (자동으로 `wss://` 사용)
-- **서버 여러 대로 확장**: 방 상태를 Redis(ElastiCache)에 두고 서버 간 공유
-- **3D 캐릭터 모델 교체**: VRoid Studio 등으로 직접 만든 3D 모델(VRM)을 Three.js로 불러와 돌돌이 대신 앉히기. 표정은 지금처럼 `react()`에서 기분(idle/think/happy/surprised/sad)만 넘겨주면 됨
-- **더 강한 봇**: 몬테카를로 트리 탐색(MCTS)으로 몇 수 앞을 읽게 하기, 또는 봇 계산을 별도 서버(예: AWS Lambda)로 분리
+- **서버 여러 대로 확장 (ALB + Auto Scaling)**: DB는 이미 RDS로 공유됩니다. 남은 건 진행 중인 방과 대기열입니다. 이 상태를 ElastiCache(Redis)로 옮기거나, ALB 스티키 세션으로 같은 방 사람을 같은 서버에 묶어야 합니다.
+- **HTTPS를 ALB + ACM 인증서로**: EC2 여러 대 앞에 둘 때
+- **비밀번호 관리**: Secrets Manager + IAM 역할, 또는 RDS IAM 인증
+- **3D 캐릭터 모델 교체**: VRoid Studio 등으로 직접 만든 3D 모델(VRM)을 Three.js로 불러와 돌돌이 대신 앉힙니다. 표정은 지금처럼 `react()`에 기분(idle/think/happy/surprised/sad)만 넘겨주면 됩니다.
+- **더 강한 봇**: 몬테카를로 트리 탐색(MCTS)으로 몇 수 앞을 읽게 하거나, 봇 계산을 별도 서버(예: AWS Lambda)로 분리합니다.
 
 ## 현재 한계
 
 - 계가 시 **죽은 돌을 자동으로 판단하지 않습니다.** 끝내기 전에 죽은 돌은 따내고 통과해야 정확합니다. (중국식 면적 계산)
-- 진행 중인 방은 서버 메모리에 있어서, 서버를 재시작하면 진행 중이던 대국은 사라집니다. (계정·레이팅·끝난 대국 기록은 데이터베이스에 남음)
-- SQLite는 파일 하나짜리 DB라 서버 한 대용입니다. 서버를 여러 대로 늘리려면 RDS 같은 공용 DB로 옮겨야 합니다.
+- 진행 중인 방은 EC2 서버 메모리에 있습니다. 그래서 서버를 재시작하면 진행 중이던 대국은 사라집니다. 계정, 레이팅, 끝난 대국 기록은 RDS에 남습니다. 같은 이유로 지금은 **EC2 한 대** 구성입니다.
 - 비밀번호 찾기·변경 기능은 아직 없습니다.
 
 ## 직접 확인해 보기 (체크리스트)
@@ -169,4 +273,4 @@ ECS, Cloud Run, Azure Container Apps 등 컨테이너 서비스에도 그대로 
 9. 새로고침해도 로그인 유지 → 로그아웃 → 다시 로그인
 10. 다른 설정끼리는 매칭되지 않는지: 한 창은 9줄, 다른 창은 19줄로 빠른 대전 → 둘 다 '상대를 찾는 중'
 11. 봇 대전: 13줄 · 3분 · 30초 3회로 돌돌이와 대국 → 시계 `3:00`, 기본 시간이 30초 남으면 "삼십 초" 안내
-12. 데이터베이스 안을 직접 보고 싶으면: [DB Browser for SQLite](https://sqlitebrowser.org/)로 `data/baduk.db` 열기 (비밀번호 칸은 해시만 보임)
+12. 데이터베이스 안을 직접 보고 싶으면: 내 컴퓨터는 [DB Browser for SQLite](https://sqlitebrowser.org/)로 `data/baduk.db`, EC2에서는 `psql`로 RDS에 접속 (비밀번호 칸은 해시만 보임)
