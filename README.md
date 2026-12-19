@@ -59,7 +59,8 @@ curl -s http://localhost/health      # "ai":{"status":"ready",...} 이면 성공
 ```
 
 - KataGo는 메모리를 약 **500MB** 씁니다. `t3.micro`(1GB)에서는 스크립트가 스왑을 만들어 주지만, 여유 있게 쓰려면 **`t3.small`(2GB)**을 추천합니다.
-- 리눅스용 KataGo는 실행 파일 하나짜리(정적 링크)라 Ubuntu 22.04·24.04에서 따로 라이브러리를 설치할 필요가 없습니다.
+- 리눅스용 KataGo는 **AppImage** 형식입니다. AppImage는 실행할 때 FUSE로 자기 자신을 마운트하는데, systemd 서비스(`baduk` 사용자)에는 그 권한이 없어 `fusermount3: mount failed: Operation not permitted`와 함께 종료됩니다(code 127). 그래서 설치 스크립트가 `katago --appimage-extract`로 `katago/squashfs-root/`에 미리 풀어 두고, 서버는 그 안의 `AppRun`을 자동으로 찾아 실행합니다. 따로 라이브러리를 설치하거나 `KATAGO_PATH`를 지정할 필요는 없습니다.
+- 이미 설치된 서버라면 `sudo bash deploy/setup-katago.sh`를 다시 실행하면 압축만 풀고 재시작합니다. 손으로 고치려면 `/opt/baduk/katago`에서 `sudo ./katago --appimage-extract && sudo chown -R baduk:baduk squashfs-root`를 실행하세요.
 - 실행 파일·신경망은 용량이 커서 GitHub에 올리지 않습니다(`.gitignore`). 각자 설치 스크립트로 받습니다.
 - 속도 조절(환경변수, `/etc/baduk.env`): `KATAGO_VISITS_NORMAL`(고급, 기본 16), `KATAGO_VISITS_HARD`(최강, 기본 40). 위치를 바꾸려면 `KATAGO_PATH`, `KATAGO_MODEL`, `KATAGO_CONFIG`.
 
@@ -173,7 +174,7 @@ tools/
   fake-katago.js          테스트용 가짜 KataGo (같은 JSON 형식으로 대답, 실력 없음)
 deploy/
   setup-ec2.sh        EC2 설치 스크립트 (Node.js·Nginx·systemd·RDS 인증서)
-  setup-katago.sh     EC2에 KataGo AI 설치 (스왑 자동 생성)
+  setup-katago.sh     EC2에 KataGo AI 설치 (AppImage 풀기, 스왑 자동 생성)
   baduk.service       systemd 서비스 (자동 시작·재시작)
   nginx-baduk.conf    Nginx 설정 (80 → 3000, 웹소켓)
 test/

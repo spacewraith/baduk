@@ -3,7 +3,10 @@
 //   node scripts/install-katago.js --no-avx2   (아주 오래된 CPU라 AVX2가 없을 때)
 //
 // 받는 것
-//   1) KataGo v1.16.4 CPU 버전(Eigen) — 그래픽카드 없이 CPU로 계산. 리눅스판은 단일 실행 파일이라 바로 실행됨
+//   1) KataGo v1.16.4 CPU 버전(Eigen) — 그래픽카드 없이 CPU로 계산.
+//      리눅스판은 AppImage 형식이다. AppImage는 실행할 때 FUSE로 자기 자신을 마운트하는데,
+//      systemd 서비스(baduk 사용자)에서는 마운트 권한이 없어 실패한다(fusermount3: Operation not permitted, code 127).
+//      그래서 설치할 때 미리 풀어 두고(katago/squashfs-root/) 그 안의 AppRun을 실행한다. 서버(katago.js)가 자동으로 찾음
 //   2) 신경망 g170e-b20c256x2 (87MB) — 프로 기사 수준. 9·13·19줄 모두 됨
 // 이미 있으면 건너뛴다. 설치 후 서버를 다시 켜면 '중급·고급·최강(AI)'을 고를 수 있다.
 
@@ -55,6 +58,35 @@ function extract(zip, dir) {
   else execFileSync('unzip', ['-o', '-q', zip, '-d', dir], { stdio: 'inherit' });
 }
 
+// AppImage인지 확인: ELF 파일의 8~10번째 바이트가 'A' 'I' 0x02
+function isAppImage(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(11);
+    fs.readSync(fd, buf, 0, 11, 0);
+    fs.closeSync(fd);
+    return buf.toString('latin1', 1, 4) === 'ELF' && buf[8] === 0x41 && buf[9] === 0x49 && buf[10] === 0x02;
+  } catch {
+    return false;
+  }
+}
+
+// AppImage를 katago/squashfs-root/ 에 풀고, 실행할 파일(AppRun) 경로를 돌려준다
+function extractAppImage(exe) {
+  const root = path.join(DIR, 'squashfs-root');
+  const appRun = path.join(root, 'AppRun');
+  if (fs.existsSync(appRun)) {
+    console.log('  이미 풀려 있음 — 건너뜀');
+    return appRun;
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+  // --appimage-extract는 FUSE 없이 현재 폴더에 squashfs-root/ 를 만든다
+  execFileSync(exe, ['--appimage-extract'], { cwd: DIR, stdio: 'ignore' });
+  if (!fs.existsSync(appRun)) throw new Error('AppImage를 풀었지만 squashfs-root/AppRun이 없습니다');
+  console.log(`  풀기 완료: ${root}`);
+  return appRun;
+}
+
 async function main() {
   const plat = process.platform === 'win32' ? 'windows' : process.platform === 'linux' ? 'linux' : null;
   if (!plat) {
@@ -86,8 +118,14 @@ async function main() {
   if (others.length) console.log(`  이미 있음 (${others[0]}) — 건너뜀`);
   else await download(MODEL_URL, model);
 
-  console.log('== 3. 확인 ==');
-  const v = execFileSync(exe, ['version'], { encoding: 'utf8' }).split('\n')[0];
+  let run = exe;
+  if (plat === 'linux' && isAppImage(exe)) {
+    console.log('== 3. AppImage 풀기 (서비스 계정에서 FUSE 없이 실행하려고) ==');
+    run = extractAppImage(exe);
+  }
+
+  console.log('== 4. 확인 ==');
+  const v = execFileSync(run, ['version'], { encoding: 'utf8' }).split('\n')[0];
   console.log(`  ${v}`);
   console.log('\n설치 완료! 서버를 다시 켜면 로비의 "봇과 연습하기"에서 중급·고급·최강(KataGo AI)을 고를 수 있어요.');
 }

@@ -8,7 +8,7 @@
 // KataGo가 없거나 실행에 실패하면 내장 봇(bot.js)으로 자동 대체된다.
 //
 // KataGo 위치 (환경변수가 있으면 우선)
-//   KATAGO_PATH   실행 파일   기본: katago/katago(.exe)
+//   KATAGO_PATH   실행 파일   기본: katago/squashfs-root/AppRun (리눅스, AppImage를 푼 것) → 없으면 katago/katago(.exe)
 //   KATAGO_MODEL  신경망 파일 기본: katago 폴더 안의 *.bin.gz / *.txt.gz
 //   KATAGO_CONFIG 설정 파일   기본: katago/analysis.cfg
 
@@ -118,7 +118,12 @@ class KataGo {
   }
 
   detect() {
-    const exe = process.env.KATAGO_PATH || findFile(KATAGO_DIR, (f) => /^katago(\.exe)?$/i.test(f));
+    // 리눅스판 KataGo는 AppImage라서, 설치 스크립트가 풀어 둔 squashfs-root/AppRun이 있으면 그걸 쓴다
+    // (AppImage를 그대로 실행하면 systemd 서비스에서 FUSE 마운트 권한이 없어 실패함)
+    const extracted = path.join(KATAGO_DIR, 'squashfs-root', 'AppRun');
+    const exe = process.env.KATAGO_PATH
+      || (fs.existsSync(extracted) ? extracted : null)
+      || findFile(KATAGO_DIR, (f) => /^katago(\.exe)?$/i.test(f));
     const model = process.env.KATAGO_MODEL || findFile(KATAGO_DIR, (f) => /\.(bin\.gz|txt\.gz)$/i.test(f));
     const config = process.env.KATAGO_CONFIG || path.join(KATAGO_DIR, 'analysis.cfg');
     return { exe, model, config, prefix: [] };
