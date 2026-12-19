@@ -1,12 +1,13 @@
 {
   "name": "baduk-online",
   "version": "1.0.0",
-  "description": "브라우저에서 상대를 찾아 실시간으로 두는 온라인 바둑 대국 서비스 (계정·레이팅·초읽기) — AWS EC2 + RDS(PostgreSQL)",
+  "description": "브라우저에서 상대를 찾아 실시간으로 두는 온라인 바둑 대국 서비스 (계정·레이팅·초읽기·KataGo AI) — AWS EC2 + RDS(PostgreSQL)",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
     "test": "node --test",
-    "migrate:pg": "node scripts/sqlite-to-postgres.js"
+    "migrate:pg": "node scripts/sqlite-to-postgres.js",
+    "katago:install": "node scripts/install-katago.js"
   },
   "engines": {
     "node": ">=22.13"

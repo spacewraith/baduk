@@ -105,6 +105,7 @@
     show('lobby');
     loadRecent();
     loadLeaderboard();
+    loadBotInfo();
   });
 
   socket.on('queued', (q) => {
@@ -157,6 +158,30 @@
     storage.set('baduk.botLevel', level);
     socket.emit('botMatch', { level, ...getSettings() });
   };
+  // AI(KataGo) 상태: 켜져 있으면 중급·고급·최강을 고를 수 있음
+  async function loadBotInfo() {
+    try {
+      const info = await (await fetch('/api/bot-info')).json();
+      const k = info.katago;
+      const el = $('aiStatus');
+      if (k.status === 'ready') {
+        el.innerHTML = '중급·고급·최강은 오픈소스 바둑 AI <b>KataGo</b>가 둡니다.';
+      } else if (k.status === 'starting') {
+        el.textContent = 'KataGo AI 준비 중… (잠시 뒤 다시 확인)';
+        setTimeout(loadBotInfo, 3000);
+      } else {
+        el.textContent = `KataGo AI 꺼짐${k.message ? ` — ${k.message}` : ''}. 입문·초급(내장 봇)만 쓸 수 있어요.`;
+      }
+      for (const lv of info.levels) {
+        const input = document.querySelector(`input[name=botLevel][value="${lv.id}"]`);
+        if (!input) continue;
+        input.disabled = !lv.available;
+        input.closest('label').classList.toggle('off', !lv.available);
+        if (!lv.available && input.checked) document.querySelector('input[name=botLevel][value="normal"]').checked = true;
+      }
+    } catch { /* 무시 */ }
+  }
+
   for (const [name, key] of [['botLevel', 'baduk.botLevel']]) {
     const saved = storage.get(key);
     const input = saved && document.querySelector(`input[name=${name}][value="${saved}"]`);
@@ -510,6 +535,7 @@
     $('status').textContent = status;
     $('info').textContent = `${g.size}줄 · 덤 ${g.komi} · ${g.moveCount}수째 · 방 ${state.code}`;
     $('tcInfo').textContent = `${state.timeControl}${state.rated ? ' · 레이팅 대국' : state.type === 'bot' ? ' · 봇 대국' : ' · 친선 대국'}`;
+    renderAi();
 
     $('btnPass').disabled = !myTurn();
     $('btnResign').disabled = g.over;
@@ -759,6 +785,36 @@
     }
   }
 
+  // ── AI 형세 판단: KataGo가 본 흑 승률과 집 차이 ──
+  function renderAi() {
+    const ai = state && state.ai;
+    const box = $('aiBox');
+    if (!ai || ai.engine !== 'katago') { box.hidden = true; return; }
+    box.hidden = false;
+    $('aiLevel').textContent = `KataGo · ${ai.level}`;
+    const e = ai.eval;
+    if (!e) {
+      $('wrBlack').style.width = '50%';
+      $('wrB').textContent = '흑 —';
+      $('wrW').textContent = '백 —';
+      $('aiLead').textContent = '첫 수를 두면 AI가 형세를 알려 줘요.';
+      return;
+    }
+    const b = Math.round(e.blackWinrate * 100);
+    $('wrBlack').style.width = `${Math.min(98, Math.max(2, e.blackWinrate * 100))}%`;
+    $('wrBar').setAttribute('aria-label', `흑 승률 ${b}%`);
+    $('wrB').textContent = `흑 ${b}%`;
+    $('wrW').textContent = `백 ${100 - b}%`;
+    if (e.blackLead === null) $('aiLead').textContent = '';
+    else {
+      const lead = Math.abs(e.blackLead);
+      const who = e.blackLead >= 0 ? '흑' : '백';
+      const mine = (e.blackLead >= 0 ? BLACK : WHITE) === state.you;
+      $('aiLead').textContent = lead < 0.5 ? '집 차이는 거의 없어요.' : `${who}이 약 ${lead.toFixed(1)}집 앞서요${mine ? ' (내가 우세)' : ''}.`;
+    }
+  }
+
   loadRecent();
   loadLeaderboard();
+  loadBotInfo();
 })();

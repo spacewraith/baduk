@@ -215,3 +215,18 @@ button.link:hover { text-decoration: underline; background: none; }
   select { min-width: 0; width: 60%; }
 }
 button.wide { white-space: normal; }
+
+/* ── AI(KataGo) ── */
+.seg.levels { flex-wrap: wrap; }
+.seg.levels span { padding: 9px 12px; }
+.seg label.ai small { font-size: 10px; font-weight: 700; color: var(--teal); margin-left: 3px; vertical-align: top; }
+.seg label.off span { opacity: .35; cursor: not-allowed; }
+.ai-status { margin: -2px 0 12px; }
+.ai-status b { color: var(--accent); }
+.ai-box { background: #1f1c18; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.ai-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 14px; }
+.ai-head small { color: var(--muted); font-size: 12px; }
+.wr-bar { height: 14px; border-radius: 99px; background: #ece6da; overflow: hidden; border: 1px solid #4a443b; }
+.wr-black { height: 100%; width: 50%; background: linear-gradient(90deg, #0d0d0d, #3a3a3a); transition: width .6s ease; }
+.wr-labels { display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
+.ai-box p { margin: 6px 0 0; }

@@ -5,3 +5,7 @@ node_modules/
 # SQLite 작업 파일
 data/*.db-wal
 data/*.db-shm
+# KataGo AI: 실행 파일·신경망은 용량이 커서 올리지 않음 (npm run katago:install 로 받음)
+katago/*
+!katago/analysis.cfg
+data/katago_logs/

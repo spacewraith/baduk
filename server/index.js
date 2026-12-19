@@ -9,6 +9,20 @@ const crypto = require('crypto');
 const { attachWebSocket } = require('./ws');
 const { Game, GoError, BLACK, WHITE } = require('./game');
 const { chooseMove } = require('./bot');
+const { KataGo } = require('./katago');
+
+// ── AI(KataGo) ── 서버가 켜질 때 KataGo를 따로 실행해 둔다. 없으면 내장 봇만 사용
+const katago = new KataGo();
+katago.start();
+
+// 봇 난이도: 입문·초급은 내장 봇, 중급·고급·최강은 KataGo AI
+const BOT_LEVELS = {
+  easy: { name: '입문', engine: 'builtin', builtin: 'easy' },
+  normal: { name: '초급', engine: 'builtin', builtin: 'normal' },
+  ai1: { name: '중급', engine: 'katago', kata: 'easy', fallback: 'normal' },
+  ai2: { name: '고급', engine: 'katago', kata: 'normal', fallback: 'normal' },
+  ai3: { name: '최강', engine: 'katago', kata: 'hard', fallback: 'normal' },
+};
 const { openStore } = require('./db');
 const Clock = require('../public/clock');
 
@@ -115,12 +129,18 @@ const api = {
       online: [...players.values()].filter((p) => p.connId && p.connId !== 'bot').length,
       playing,
       queue: queue.length,
+      ai: katago.info(),
       uptimeSec: Math.round(process.uptime()),
     }, dbOk ? 200 : 503);
   },
   'GET /api/games': async (req, res) => sendJson(res, await db.recentGames(20)),
   'GET /api/leaderboard': async (req, res) => sendJson(res, await db.leaderboard(20)),
   'GET /api/me': async (req, res) => sendJson(res, { user: await currentUser(req) }),
+  // AI 상태: 로비에서 KataGo 사용 가능 여부와 난이도 목록을 보여 줄 때
+  'GET /api/bot-info': (req, res) => sendJson(res, {
+    katago: katago.info(),
+    levels: Object.entries(BOT_LEVELS).map(([id, l]) => ({ id, name: l.name, engine: l.engine, available: l.engine === 'builtin' || katago.ready })),
+  }),
   'GET /api/time-options': (req, res) => sendJson(res, { mainMinutes: Clock.MAIN_MINUTES, byo: Clock.BYO_OPTIONS, default: Clock.DEFAULT }),
 
   'POST /api/signup': async (req, res) => {
@@ -237,6 +257,8 @@ function viewFor(room, token) {
     timeControl: Clock.describe(room.tc),
     rated: !!room.rated,
     ratings: room.ratings || null, // 대국이 끝나면 레이팅 변화 { black:{before,after}, white:{...} }
+    // 봇(KataGo) 대국: AI가 본 형세 — 흑 승률(0~1), 흑 기준 집 차이
+    ai: room.type === 'bot' ? { engine: room.engine, level: room.botLevelName, eval: room.aiEval || null } : null,
     game: room.game ? room.game.snapshot() : null,
   };
 }
@@ -271,7 +293,7 @@ function startRoom(room) {
   room.game.start();
   room.status = 'playing';
   room.startedAt = Date.now();
-  const label = { quick: '빠른 대전', invite: '방 초대', bot: `봇 대전 · ${room.botLevel}` }[room.type];
+  const label = { quick: '빠른 대전', invite: '방 초대', bot: `봇 대전 · ${room.botLevelName}${room.engine === 'katago' ? ' · KataGo AI' : ''}` }[room.type];
   console.log(`[room ${room.code}] 대국 시작 (${label}, ${room.size}줄, ${Clock.describe(room.tc)}${room.rated ? ', 레이팅' : ''})`);
 }
 
@@ -290,19 +312,42 @@ function scheduleBot(room) {
   const g = room.game;
   const botToken = room.colors[g.turn];
   if (!isBotToken(botToken)) return;
-  // 사람처럼 잠깐 생각하는 시간
-  room.botTimer = setTimeout(() => {
+  const color = g.turn;
+  const moveNo = g.moves.length;
+  const lv = BOT_LEVELS[room.botLevel] || BOT_LEVELS.normal;
+  // 사람처럼 잠깐 생각하는 시간 (KataGo가 더 오래 생각하면 그만큼 기다림)
+  room.botTimer = setTimeout(async () => {
+    let mv;
+    let usedAi = false;
+    if (room.engine === 'katago' && katago.ready) {
+      try {
+        const r = await katago.genmove(g, lv.kata);
+        mv = r.move;
+        if (r.eval) room.aiEval = r.eval;
+        usedAi = true;
+      } catch (err) {
+        console.log(`[room ${room.code}] KataGo 오류 → 이번 수는 내장 봇: ${err.message}`);
+      }
+    }
     room.botTimer = null;
-    if (room.status !== 'playing' || room.game !== g || g.over || g.turn !== colorOf(room, botToken)) return;
-    const mv = chooseMove(g, g.turn, room.botLevel);
+    // 기다리는 동안 상황이 바뀌었으면(기권, 나감, 시간패 등) 버린다
+    if (room.status !== 'playing' || room.game !== g || g.over || g.turn !== color || g.moves.length !== moveNo) return;
+    if (!usedAi) mv = chooseMove(g, color, lv.builtin || lv.fallback || 'normal');
     try {
-      if (mv) g.play(g.turn, mv.x, mv.y);
-      else g.pass(g.turn);
+      if (mv) g.play(color, mv.x, mv.y);
+      else g.pass(color);
     } catch (err) {
-      g.pass(g.turn); // 만일의 경우 통과
+      // AI가 고른 수가 우리 규칙에서 안 되면 내장 봇이 다시 고름
+      const alt = chooseMove(g, color, 'normal');
+      try {
+        if (alt) g.play(color, alt.x, alt.y);
+        else g.pass(color);
+      } catch {
+        g.pass(color);
+      }
     }
     afterChange(room);
-  }, 450 + Math.random() * 650);
+  }, 350 + Math.random() * 450);
 }
 
 function removeRoom(room) {
@@ -511,17 +556,26 @@ const handlers = {
     afterChange(room);
   },
 
-  // 봇과 연습 대국: level = 'easy' | 'normal', 판 크기·시간은 대국 설정을 따름
+  // 봇과 연습 대국: level = easy·normal(내장 봇) | ai1·ai2·ai3(KataGo AI), 판 크기·시간은 대국 설정을 따름
   botMatch(conn, data = {}) {
     const { token, p } = me(conn);
     const room = currentRoom(p);
     if (room && room.status !== 'finished') throw new GoError('이미 방에 들어가 있습니다.');
     queue = queue.filter((q) => q.token !== token);
-    const level = data.level === 'easy' ? 'easy' : 'normal';
+    const level = Object.prototype.hasOwnProperty.call(BOT_LEVELS, data.level) ? data.level : 'easy';
+    const lv = BOT_LEVELS[level];
+    let engine = lv.engine;
+    if (engine === 'katago' && !katago.ready) {
+      engine = 'builtin';
+      conn.emit('notice', 'KataGo AI가 꺼져 있어서 내장 봇(초급)이 대신 둡니다.');
+    }
     const botToken = `bot:${crypto.randomUUID()}`;
-    players.set(botToken, { name: level === 'easy' ? '돌돌이 (쉬움)' : '돌돌이 (보통)', connId: 'bot', roomCode: null, userId: null });
+    const name = engine === 'katago' ? `돌돌이 (${lv.name} · KataGo AI)` : `돌돌이 (${lv.engine === 'katago' ? '초급' : lv.name})`;
+    players.set(botToken, { name, connId: 'bot', roomCode: null, userId: null });
     const r = createRoom('bot', [token, botToken], normalizeSettings(data));
     r.botLevel = level;
+    r.botLevelName = lv.name;
+    r.engine = engine;
     startRoom(r);
     afterChange(r);
   },
@@ -651,6 +705,7 @@ setInterval(() => {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, async () => {
     server.close();
+    katago.stop();
     try { await db?.close(); } catch { /* 이미 닫힘 */ }
     process.exit(0);
   });

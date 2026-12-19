@@ -83,11 +83,15 @@
     <section class="card">
       <h3>봇과 연습하기</h3>
       <div class="bot-row">
-        <div class="seg" role="radiogroup" aria-label="난이도">
-          <label><input type="radio" name="botLevel" value="easy" checked><span>쉬움</span></label>
-          <label><input type="radio" name="botLevel" value="normal"><span>보통</span></label>
+        <div class="seg levels" role="radiogroup" aria-label="난이도">
+          <label><input type="radio" name="botLevel" value="easy" checked><span>입문</span></label>
+          <label><input type="radio" name="botLevel" value="normal"><span>초급</span></label>
+          <label class="ai"><input type="radio" name="botLevel" value="ai1"><span>중급<small>AI</small></span></label>
+          <label class="ai"><input type="radio" name="botLevel" value="ai2"><span>고급<small>AI</small></span></label>
+          <label class="ai"><input type="radio" name="botLevel" value="ai3"><span>최강<small>AI</small></span></label>
         </div>
       </div>
+      <p id="aiStatus" class="muted small ai-status">AI 상태를 확인하는 중…</p>
       <button id="btnBot" class="wide">돌돌이와 대국 (나는 흑 · 위의 대국 설정 사용)</button>
     </section>
 
@@ -162,6 +166,15 @@
       <p id="status" class="status"></p>
       <p id="info" class="muted small"></p>
       <p id="tcInfo" class="muted small"></p>
+      <!-- AI 형세 판단 (KataGo 봇 대국) -->
+      <div id="aiBox" class="ai-box" hidden>
+        <div class="ai-head"><b>AI 형세 판단</b><small id="aiLevel"></small></div>
+        <div class="wr-bar" role="img" id="wrBar" aria-label="흑 승률">
+          <div class="wr-black" id="wrBlack"></div>
+        </div>
+        <div class="wr-labels"><span id="wrB">흑 50%</span><span id="wrW">백 50%</span></div>
+        <p id="aiLead" class="muted small"></p>
+      </div>
       <div class="actions">
         <button id="btnPass">통과</button>
         <button id="btnResign" class="danger">기권</button>

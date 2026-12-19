@@ -24,6 +24,45 @@
 | 초읽기 음성 | 내 차례에 시간이 얼마 안 남으면 소리 내어 세어 줌: "삼십 초", "이십 초", 10초부터 "열, 아홉, … 하나". 초읽기에 들어가면 "초읽기 시작, 3회", 횟수를 쓰면 "초읽기 2회 남았습니다", 마지막이면 "마지막 초읽기입니다". 브라우저의 한국어 음성(TTS)을 쓰고, 한국어 음성이 없으면 '삐' 소리로 셈 |
 | 바둑돌 소리 | 돌을 놓을 때 '딱' 소리, 돌을 따내면 '달그락' 소리. 음원 파일 없이 Web Audio로 합성 (`public/sound.js`). 대국 패널에서 효과음·초읽기 음성을 각각 끄고 켤 수 있음 |
 
+### 4단계: AI (KataGo)
+
+| 기능 | 내용 |
+|---|---|
+| KataGo AI 봇 | 오픈소스 바둑 AI **[KataGo](https://github.com/lightvector/KataGo)**를 서버에서 따로 실행해 두고, 봇 차례마다 지금까지의 수순을 보내 둘 수를 받아옴 (`server/katago.js`). 신경망은 프로 기사 수준의 `g170e-b20c256x2` |
+| 난이도 5단계 | **입문 · 초급**: 내장 봇(규칙 기반) / **중급**: KataGo 신경망의 직감(정책)에서 상위 후보 중 확률적으로 골라 가끔 실수 / **고급**: 16번 탐색 / **최강**: 40번 탐색. CPU 2개 기준 고급 약 1초, 최강 약 3초 |
+| AI 형세 판단 | KataGo 봇 대국에서 매 수마다 **흑·백 승률 막대**와 **몇 집 앞서는지** 표시 |
+| 자동 대체 | KataGo가 없거나 꺼지면 로비에 "KataGo AI 꺼짐"이 뜨고 중급·고급·최강은 선택 불가, 입문·초급(내장 봇)은 그대로 동작. 대국 중 KataGo 오류가 나면 그 수만 내장 봇이 둠 |
+
+**연결 방식:** KataGo를 '분석 엔진' 모드(`katago analysis`)로 띄우고 표준 입출력으로 JSON을 한 줄씩 주고받습니다. 분석 엔진은 질문 여러 개를 동시에 처리하므로 봇 대국이 여러 판이어도 KataGo 하나로 충분합니다. 우리 서버와 규칙(면적 계산·자충수 금지·동형반복 금지)을 맞추고, `friendlyPassOk: false`로 KataGo가 상대의 죽은 돌을 다 따낸 뒤에만 통과하게 해서 우리 계가(죽은 돌 자동 판단 없음)와 결과가 맞도록 했습니다.
+
+```
+서버 ──{"moves":[["B","E5"],["W","C5"]],"rules":{...},"komi":6.5,"maxVisits":40}──▶ KataGo
+서버 ◀──{"moveInfos":[{"move":"D4","order":0,...}],"rootInfo":{"winrate":0.34,"scoreLead":-1.5}}── KataGo
+```
+
+### AI(KataGo) 설치
+
+**내 컴퓨터 (윈도우·리눅스 공통, 한 번만):**
+
+```bash
+npm run katago:install      # KataGo v1.16.4(CPU) + 신경망(87MB)을 GitHub에서 받아 katago/ 폴더에 넣음
+node server/index.js        # 서버 창에 "[katago] 준비 완료"가 뜨면 성공
+```
+
+**EC2 (setup-ec2.sh로 서버를 설치한 뒤 한 번만):**
+
+```bash
+cd ~/baduk && git pull
+sudo bash deploy/setup-ec2.sh       # 새 코드 배포
+sudo bash deploy/setup-katago.sh    # KataGo + 신경망 설치, 메모리 2GB 미만이면 스왑 2GB 자동 생성, 재시작
+curl -s http://localhost/health      # "ai":{"status":"ready",...} 이면 성공
+```
+
+- KataGo는 메모리를 약 **500MB** 씁니다. `t3.micro`(1GB)에서는 스크립트가 스왑을 만들어 주지만, 여유 있게 쓰려면 **`t3.small`(2GB)**을 추천합니다.
+- 리눅스용 KataGo는 실행 파일 하나짜리(정적 링크)라 Ubuntu 22.04·24.04에서 따로 라이브러리를 설치할 필요가 없습니다.
+- 실행 파일·신경망은 용량이 커서 GitHub에 올리지 않습니다(`.gitignore`). 각자 설치 스크립트로 받습니다.
+- 속도 조절(환경변수, `/etc/baduk.env`): `KATAGO_VISITS_NORMAL`(고급, 기본 16), `KATAGO_VISITS_HARD`(최강, 기본 40). 위치를 바꾸려면 `KATAGO_PATH`, `KATAGO_MODEL`, `KATAGO_CONFIG`.
+
 ### API (데이터베이스와 연결된 주소)
 
 | 주소 | 설명 |
@@ -41,12 +80,12 @@
 
 | 기능 | 내용 |
 |---|---|
-| 봇 대전 | 로비의 **봇과 연습하기**에서 난이도(쉬움/보통)와 판 크기(9·13·19줄)를 골라 혼자 대국. 사람이 흑. 봇은 서버에서 동작 (`server/bot.js`) |
+| 봇 대전 | 로비의 **봇과 연습하기**에서 난이도를 골라 혼자 대국. 사람이 흑. 입문·초급은 내장 봇(`server/bot.js`), 중급·고급·최강은 KataGo AI (4단계 참고) |
 | 3D 대국 장면 | 네온 조명이 비치는 어두운 바의 둥근 테이블에서 대국. 건너편에 상대 캐릭터 **돌돌이**가 앉아 있음. 드래그로 시점 회전, 휠·두 손가락으로 확대, 클릭(탭)으로 착수. 패널의 체크박스로 2D 판과 전환 |
 | 기보 | 대국 패널에 수순을 `12. ○ D4` 형식으로 표시 |
 | 캐릭터 반응 | 돌을 따내거나 따이면 놀라거나 기뻐하고, 상대 차례엔 생각하는 표정, 대국이 끝나면 승패에 따라 반응 (말풍선 대사 포함). 사람끼리 둘 때는 상대의 아바타 역할 |
 
-**봇의 원리:** 수읽기(탐색) 없이 모든 빈 자리를 한 번씩 검토해 점수를 매기는 규칙 기반 봇입니다. 따내기 · 단수 탈출 · 단수 몰기에 가산점, 자충 · 1선 · 내 집 메우기는 감점하고, 세력 지도(돌마다 주변 3칸에 영향력)를 그려 경계선에 두도록 합니다. '쉬움'은 세력 판단을 빼고 무작위성을 크게 줘서 실수를 자주 합니다. 한 수 계산은 19줄에서도 1ms 이내라 서버 부담이 거의 없습니다. 봇끼리 대국시켜 보면 '보통'이 '쉬움'을 9줄 28/30, 13줄 9/10, 19줄 6/6으로 이깁니다. 바둑을 둘 줄 아는 사람에게는 '보통'도 쉬운 수준입니다.
+**내장 봇의 원리 (입문·초급):** 수읽기(탐색) 없이 모든 빈 자리를 한 번씩 검토해 점수를 매기는 규칙 기반 봇입니다. 따내기 · 단수 탈출 · 단수 몰기에 가산점, 자충 · 1선 · 내 집 메우기는 감점하고, 세력 지도(돌마다 주변 3칸에 영향력)를 그려 경계선에 두도록 합니다. '쉬움'은 세력 판단을 빼고 무작위성을 크게 줘서 실수를 자주 합니다. 한 수 계산은 19줄에서도 1ms 이내라 서버 부담이 거의 없습니다. 봇끼리 대국시켜 보면 '보통'이 '쉬움'을 9줄 28/30, 13줄 9/10, 19줄 6/6으로 이깁니다. 바둑을 둘 줄 아는 사람에게는 '보통'도 쉬운 수준입니다.
 
 **3D 장면 (`public/scene3d.js`):** 외부 라이브러리 없이 브라우저의 WebGL로 직접 구현했습니다. 기본 도형(구·원기둥·상자·평면)을 만들어 조합하고, 셰이더에서 조명 5개(천장 램프, 분홍·청록 네온, 촛불, TV)와 안개를 계산합니다. 바둑판 무늬·캐릭터 얼굴·TV 화면은 캔버스에 그린 그림을 텍스처로 입힙니다. 클릭한 화면 좌표에서 광선을 쏴서 바둑판 면과 만나는 점을 구해 교차점을 찾습니다(레이캐스팅). WebGL을 지원하지 않는 브라우저에서는 자동으로 2D 판만 나옵니다.
 
@@ -61,6 +100,7 @@
                                         ├─ Nginx        80/443 → 127.0.0.1:3000, /ws 웹소켓 중계
                                         └─ Node.js 서버  server/index.js  (systemd 서비스 'baduk')
                                                │  매칭 · 방 · 진행 중 대국: 서버 메모리
+                                               ├─ KataGo AI (자식 프로세스, JSON으로 대화) — 봇 대전·형세 판단
                                                │
                                                └──5432 (SSL)──▶ RDS for PostgreSQL (사설 서브넷, 외부 접속 불가)
                                                                  users · sessions · games
@@ -113,7 +153,8 @@ TEST_DATABASE_URL=postgres://user:pass@localhost:5432/baduk_test npm test
 server/
   index.js        게임 서버: 화면 파일 배포, 매칭, 방 관리, 실시간 동기화
   game.js         바둑 규칙 엔진 (착수·따내기·금지수·계가·시계)
-  bot.js          바둑 봇 (쉬움/보통)
+  bot.js          내장 바둑 봇 (입문/초급)
+  katago.js       KataGo AI 연동 (분석 엔진 실행 · 질문 · 대답 해석 · 형세)
   ws.js           웹소켓 서버 (외부 라이브러리 없이 구현)
   db.js           데이터베이스: 계정·세션·대국 기록·레이팅 (SQL 한 벌, 아래 드라이버 중 하나로 실행)
   db-postgres.js  PostgreSQL(RDS) 드라이버 — 연결 풀, SSL, 트랜잭션
@@ -125,14 +166,21 @@ public/
   scene3d.js   3D 대국 장면 (WebGL)
 scripts/
   sqlite-to-postgres.js   기존 SQLite 데이터를 RDS로 옮기기 (한 번만)
+  install-katago.js       KataGo + 신경망 내려받기 (npm run katago:install)
+katago/
+  analysis.cfg            KataGo 설정 (여기에 실행 파일·신경망이 설치됨)
+tools/
+  fake-katago.js          테스트용 가짜 KataGo (같은 JSON 형식으로 대답, 실력 없음)
 deploy/
   setup-ec2.sh        EC2 설치 스크립트 (Node.js·Nginx·systemd·RDS 인증서)
+  setup-katago.sh     EC2에 KataGo AI 설치 (스왑 자동 생성)
   baduk.service       systemd 서비스 (자동 시작·재시작)
   nginx-baduk.conf    Nginx 설정 (80 → 3000, 웹소켓)
 test/
   game.test.js   규칙 · 초읽기 시계 테스트
   db.test.js     회원가입 · 로그인 · Elo 레이팅 테스트 (SQLite, 선택적으로 PostgreSQL)
   bot.test.js    봇 테스트 (따내기·단수 탈출·끝까지 두기·난이도 차이)
+  katago.test.js KataGo 연동 테스트 (좌표 변환·규칙·가짜 엔진과 통신·설치돼 있으면 진짜 KataGo로 한 수)
 ```
 
 ### 한 수가 전달되는 과정 (발표 슬라이드 8번과 같은 흐름)
@@ -171,7 +219,7 @@ test/
 
 ### 3. EC2 만들기 (EC2 → 인스턴스 시작)
 
-- AMI: **Ubuntu Server 24.04 LTS**, 유형: `t3.micro` (또는 `t2.micro`)
+- AMI: **Ubuntu Server 24.04 LTS**, 유형: `t3.micro` (또는 `t2.micro`). KataGo AI까지 켤 거면 `t3.small` 추천
 - 키 페어 생성, 보안 그룹은 `baduk-web-sg`, **RDS와 같은 VPC**
 - (권장) 탄력적 IP를 할당해 연결하면, 인스턴스를 껐다 켜도 주소가 바뀌지 않습니다.
 
@@ -250,7 +298,8 @@ docker run -d -p 80:3000 --env-file /etc/baduk.env -e HOST=0.0.0.0 \
 - **HTTPS를 ALB + ACM 인증서로**: EC2 여러 대 앞에 둘 때
 - **비밀번호 관리**: Secrets Manager + IAM 역할, 또는 RDS IAM 인증
 - **3D 캐릭터 모델 교체**: VRoid Studio 등으로 직접 만든 3D 모델(VRM)을 Three.js로 불러와 돌돌이 대신 앉힙니다. 표정은 지금처럼 `react()`에 기분(idle/think/happy/surprised/sad)만 넘겨주면 됩니다.
-- **더 강한 봇**: 몬테카를로 트리 탐색(MCTS)으로 몇 수 앞을 읽게 하거나, 봇 계산을 별도 서버(예: AWS Lambda)로 분리합니다.
+- **AI 서버 분리**: KataGo를 GPU 인스턴스(예: `g4dn.xlarge`) 한 대에 두고 게임 서버 여러 대가 함께 쓰기
+- **대국 후 AI 복기**: 끝난 대국의 기보를 KataGo로 분석해 승률 그래프와 실수한 수 표시
 
 ## 현재 한계
 
@@ -273,4 +322,5 @@ docker run -d -p 80:3000 --env-file /etc/baduk.env -e HOST=0.0.0.0 \
 9. 새로고침해도 로그인 유지 → 로그아웃 → 다시 로그인
 10. 다른 설정끼리는 매칭되지 않는지: 한 창은 9줄, 다른 창은 19줄로 빠른 대전 → 둘 다 '상대를 찾는 중'
 11. 봇 대전: 13줄 · 3분 · 30초 3회로 돌돌이와 대국 → 시계 `3:00`, 기본 시간이 30초 남으면 "삼십 초" 안내
-12. 데이터베이스 안을 직접 보고 싶으면: 내 컴퓨터는 [DB Browser for SQLite](https://sqlitebrowser.org/)로 `data/baduk.db`, EC2에서는 `psql`로 RDS에 접속 (비밀번호 칸은 해시만 보임)
+12. AI: `npm run katago:install` 후 서버 재시작 → 로비 '봇과 연습하기'에 "KataGo가 둡니다" → 9줄 · **최강** 선택 → 돌돌이 이름에 `KataGo AI`, 한 수 두면 2~4초 뒤 AI가 두고 오른쪽 **AI 형세 판단**에 승률 막대와 "백이 약 3.2집 앞서요" 같은 문구
+13. 데이터베이스 안을 직접 보고 싶으면: 내 컴퓨터는 [DB Browser for SQLite](https://sqlitebrowser.org/)로 `data/baduk.db`, EC2에서는 `psql`로 RDS에 접속 (비밀번호 칸은 해시만 보임)

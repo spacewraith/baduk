@@ -40,6 +40,9 @@ if [ "$SRC" != "$APP" ]; then
     if [ -f "$SRC/data/$f" ] && [ ! -f "$APP/data/$f" ]; then cp "$SRC/data/$f" "$APP/data/"; fi
   done
 fi
+# KataGo AI 설정 파일 (실행 파일·신경망은 setup-katago.sh로 따로 받고, 다시 배포해도 지우지 않음)
+mkdir -p "$APP/katago"
+cp "$SRC/katago/analysis.cfg" "$APP/katago/analysis.cfg"
 cd "$APP"
 npm ci --omit=dev
 
@@ -85,3 +88,6 @@ else
   echo
 fi
 echo "로그 보기: journalctl -u baduk -f"
+if [ ! -f "$APP/katago/katago" ]; then
+  echo "AI(KataGo)도 켜려면: sudo bash deploy/setup-katago.sh"
+fi
